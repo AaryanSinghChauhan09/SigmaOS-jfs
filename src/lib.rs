@@ -1,240 +1,173 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-jfs: jfs component model.
+//! SigmaOS-jfs — JFS filesystem inspection.
 //!
-//! Real implementation: jfs_items, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Parses the JFS aggregate superblock (magic 0x482B at byte
+//! offset 32768), reports geometry/state, and detects JFS
+//! tooling and mounts.
 
-use std::collections::BTreeMap;
-use std::fmt;
+/// JFS superblock magic.
+pub const JFS_MAGIC: u32 = 0x482b;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JfsItem {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+/// Candidate superblock offsets (primary + known alternates).
+pub const SB_OFFSETS: &[u64] = &[32768, 32768 + 64, 4096, 8192];
+
+/// Parsed JFS superblock fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Superblock {
+    pub version: u32,
+    pub size_blocks: u64,
+    pub block_size: u32,
+    pub log2_block_size: u32,
+    pub physical_block_size: u32,
+    pub log2_phys_block_size: u32,
+    pub aim2: i32,
+    pub flag: u32,
+    pub state: u32,
+    pub comlog: u8,
+    pub vfslog: u8,
+    pub offset: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum JfsError {
-    EmptyJfsItemName,
-    DuplicateJfsItem(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for JfsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyJfsItemName => write!(f, "jfs_item name must not be empty"),
-            Self::DuplicateJfsItem(id) => write!(f, "duplicate jfs_item {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
+impl Superblock {
+    pub fn aggregate_bytes(&self) -> u64 {
+        self.size_blocks * self.block_size as u64
+    }
+    pub fn is_clean(&self) -> bool {
+        self.state & 0x0001 != 0
+    } // s_state CLEAN bit per JFS docs varies; report raw too
+    pub fn needs_repair(&self) -> bool {
+        self.state != 0 && !self.is_clean()
     }
 }
 
-impl std::error::Error for JfsError {}
-
-pub struct Jfs {
-    pub name: String,
-    jfs_items: BTreeMap<String, JfsItem>,
-    events: BTreeMap<String, Event>,
+fn ru32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+fn ru64(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
-impl Jfs {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            jfs_items: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
+/// Parse superblock at a given offset.
+pub fn parse_at(img: &[u8], off: u64) -> Option<Superblock> {
+    let o = off as usize;
+    if o + 64 > img.len() {
+        return None;
     }
+    if ru32(img, o) != JFS_MAGIC {
+        return None;
+    }
+    Some(Superblock {
+        version: ru32(img, o + 4),
+        size_blocks: ru64(img, o + 8),
+        block_size: ru32(img, o + 16),
+        log2_block_size: ru32(img, o + 20),
+        physical_block_size: ru32(img, o + 28),
+        log2_phys_block_size: ru32(img, o + 32),
+        aim2: ru32(img, o + 36) as i32,
+        flag: ru32(img, o + 40),
+        state: ru32(img, o + 44),
+        comlog: img[o + 48],
+        vfslog: img[o + 49],
+        offset: off,
+    })
+}
 
-    pub fn add_jfs_item(&mut self, item: JfsItem) -> Result<(), JfsError> {
-        if item.name.trim().is_empty() {
-            return Err(JfsError::EmptyJfsItemName);
-        }
-        let id = item.id.clone();
-        if self.jfs_items.contains_key(&id) {
-            return Err(JfsError::DuplicateJfsItem(id.clone()));
-        }
-        self.jfs_items.insert(id, item);
-        Ok(())
-    }
+/// Scan candidate offsets for a valid superblock.
+pub fn parse_image(img: &[u8]) -> Option<Superblock> {
+    SB_OFFSETS.iter().find_map(|&o| parse_at(img, o))
+}
 
-    pub fn jfs_item_count(&self) -> usize {
-        self.jfs_items.len()
-    }
+/// Read a file and parse as JFS image (or device).
+pub fn inspect(path: &str) -> Result<Option<Superblock>, String> {
+    use std::io::Read;
+    // Read enough to cover max offset + superblock (~40KB)
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
+    let mut buf = vec![0u8; 40000];
+    let n = f.read(&mut buf).map_err(|e| format!("read {path}: {e}"))?;
+    buf.truncate(n);
+    Ok(parse_image(&buf))
+}
 
-    pub fn get_jfs_item(&self, id: &str) -> Option<&JfsItem> {
-        self.jfs_items.get(id)
-    }
+/// JFS mount entries from /proc/mounts.
+pub fn mounted_jfs() -> Vec<(String, String)> {
+    std::fs::read_to_string("/proc/mounts")
+        .map(|t| {
+            t.lines()
+                .filter_map(|l| {
+                    let p: Vec<&str> = l.split_whitespace().collect();
+                    if p.len() >= 3 && p[2].starts_with("jfs") {
+                        Some((p[1].to_string(), p[0].to_string()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
-    pub fn add_event(&mut self, event: Event) -> Result<(), JfsError> {
-        if event.subject.trim().is_empty() {
-            return Err(JfsError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
+/// Available JFS tools.
+pub fn tools() -> Vec<(&'static str, bool)> {
+    [
+        "mkfs.jfs",
+        "fsck.jfs",
+        "jfs_debugfs",
+        "jfs_fscklog",
+        "jfs_mkfs",
+    ]
+    .iter()
+    .map(|t| (*t, which(t)))
+    .collect()
+}
 
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
+fn which(name: &str) -> bool {
+    let paths = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    paths
+        .split(':')
+        .any(|d| std::path::Path::new(d).join(name).exists())
+}
 
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn jfs_items(&self) -> impl Iterator<Item = &JfsItem> {
-        self.jfs_items.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.jfs_items.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, JfsError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(JfsError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || JfsError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_jfs_item(JfsItem {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
-            }
-        }
-        Ok(store)
-    }
+/// LVM/device mapper JFS? Check if a mounted fs is JFS.
+pub fn is_jfs_mount(source: &str) -> bool {
+    mounted_jfs().iter().any(|(_, s)| s == source)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_jfs_item(id: &str, name: &str) -> JfsItem {
-        JfsItem {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    fn make_sb() -> Vec<u8> {
+        let mut img = vec![0u8; 40000];
+        let o = 32768usize;
+        img[o..o + 4].copy_from_slice(&JFS_MAGIC.to_le_bytes());
+        img[o + 4..o + 8].copy_from_slice(&1u32.to_le_bytes()); // version
+        img[o + 8..o + 16].copy_from_slice(&1024u64.to_le_bytes()); // size blocks
+        img[o + 16..o + 20].copy_from_slice(&4096u32.to_le_bytes()); // block size
+        img[o + 20..o + 24].copy_from_slice(&12u32.to_le_bytes()); // l2bsize
+        img[o + 28..o + 32].copy_from_slice(&512u32.to_le_bytes()); // phys block
+        img[o + 32..o + 36].copy_from_slice(&9u32.to_le_bytes());
+        img[o + 44..o + 48].copy_from_slice(&1u32.to_le_bytes()); // state clean
+        img
     }
 
     #[test]
-    fn test_create() {
-        let m = Jfs::new("Jfs");
-        assert_eq!(m.name, "Jfs");
-        assert_eq!(m.jfs_item_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn parse_fixture() {
+        let img = make_sb();
+        let sb = parse_image(&img).unwrap();
+        assert_eq!(sb.block_size, 4096);
+        assert_eq!(sb.aggregate_bytes(), 1024 * 4096);
+        assert!(sb.is_clean());
     }
 
     #[test]
-    fn test_add_jfs_item() {
-        let mut m = Jfs::new("Jfs");
-        m.add_jfs_item(sample_jfs_item("a1", "Alpha")).unwrap();
-        assert_eq!(m.jfs_item_count(), 1);
-        assert!(m.get_jfs_item("a1").is_some());
+    fn wrong_magic_none() {
+        let img = vec![0u8; 40000];
+        assert!(parse_image(&img).is_none());
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = Jfs::new("Jfs");
-        assert!(m.add_jfs_item(sample_jfs_item("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = Jfs::new("Jfs");
-        m.add_jfs_item(sample_jfs_item("x", "One")).unwrap();
-        assert!(m.add_jfs_item(sample_jfs_item("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = Jfs::new("Jfs");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn parse_at_offset() {
+        let img = make_sb();
+        assert!(parse_at(&img, 32768).is_some());
+        assert!(parse_at(&img, 999999).is_none());
     }
 }
