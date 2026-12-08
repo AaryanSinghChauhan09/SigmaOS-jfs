@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-jfs — JFS filesystem inspection.
 //!
 //! Parses the JFS aggregate superblock (magic 0x482B at byte
