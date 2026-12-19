@@ -1,6 +1,6 @@
 ---
 name: sigmaos-jfs-maintenance
-description: Maintain SigmaOS-jfs (system): JFS
+description: "Maintain SigmaOS-jfs (system): JFS"
 ---
 
 # SigmaOS-jfs Maintenance & Parity Skill
