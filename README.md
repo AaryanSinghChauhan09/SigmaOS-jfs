@@ -1,6 +1,6 @@
 # SigmaOS-jfs
 
-- **Description:** JFS
+- **Description:** SigmaOS-jfs — Filesystem component for SigmaOS.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~209 non-empty LOC
 - **Tests:** `tests/` present
