@@ -7,7 +7,7 @@ description = "JFS filesystem inspection"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-jfs"]
 depends_on = []
 
 [maturity]
