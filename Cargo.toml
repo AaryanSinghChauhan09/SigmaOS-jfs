@@ -3,7 +3,7 @@ name = "SigmaOS-jfs"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS jfs component - filesystem"
+description = "JFS filesystem inspection"
 
 [lib]
 name = "jfs"
