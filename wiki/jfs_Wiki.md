@@ -4,7 +4,7 @@ JFS
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-jfs`
 - **Maturity:** Implemented
 - **Language:** rust
 
