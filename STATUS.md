@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** JFS
+- **Description:** JFS filesystem inspection
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-jfs` · Version `0.1.0` · Kind `filesystem` · Category `Filesystem`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
